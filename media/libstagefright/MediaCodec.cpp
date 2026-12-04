@@ -7712,24 +7712,36 @@ status_t MediaCodec::connectToSurface(const sp<Surface> &surface, uint32_t *gene
             // TODO: come up with a unique scheme if other producers also set the generation number.
             static uint32_t sSurfaceGeneration = 0;
             *generation = (getpid() << 10) | (++sSurfaceGeneration & ((1 << 10) - 1));
-            surface->setGenerationNumber(*generation);
+            err = surface->setGenerationNumber(*generation);
             ALOGI("[%s] setting surface generation to %u", mComponentName.c_str(), *generation);
 
             // HACK: clear any free buffers. Remove when connect will automatically do this.
             // This is needed as the consumer may be holding onto stale frames that it can reattach
             // to this surface after disconnect/connect, and those free frames would inherit the new
             // generation number. Disconnecting after setting a unique generation prevents this.
-            nativeWindowDisconnect(surface.get(), "connectToSurface(reconnect)");
-            sp<SurfaceListener> listener =
-                    new OnBufferReleasedListener(*generation, mBufferChannel);
-            err = surfaceConnectWithListener(
-                    surface, listener, "connectToSurface(reconnect-with-listener)");
+            status_t disconnectErr = nativeWindowDisconnect(surface.get(), "connectToSurface(reconnect)");
+            if (err == OK) {
+                err = disconnectErr;
+            }
+            if (err == OK) {
+                sp<SurfaceListener> listener =
+                        new OnBufferReleasedListener(*generation, mBufferChannel);
+                err = surfaceConnectWithListener(
+                        surface, listener, "connectToSurface(reconnect-with-listener)");
+            }
+            if (err == OK) {
+                // Disconnect reset Surface's local generation. attachBuffer() uses it
+                // to stamp OMX buffers before submitting them to the producer.
+                err = surface->setGenerationNumber(*generation);
+                if (err != OK) {
+                    nativeWindowDisconnect(surface.get(), "connectToSurface(setGenerationNumber failed)");
+                }
+            }
         }
 
         if (err != OK) {
             *generation = 0;
-            ALOGE("nativeWindowConnect/surfaceConnectWithListener returned an error: %s (%d)",
-                    strerror(-err), err);
+            ALOGE("Failed to connect and configure output surface: %s (%d)", strerror(-err), err);
         } else {
             if (!mAllowFrameDroppingBySurface) {
                 disableLegacyBufferDropPostQ(surface);
